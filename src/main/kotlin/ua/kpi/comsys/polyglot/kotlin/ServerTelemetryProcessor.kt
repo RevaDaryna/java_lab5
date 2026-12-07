@@ -1,19 +1,30 @@
 package ua.kpi.comsys.polyglot.kotlin
 
+import java.io.Closeable
+import java.io.IOException
+import java.util.concurrent.CompletableFuture
 import java.util.concurrent.Executors
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.asCoroutineDispatcher
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.future.future
 import ua.kpi.comsys.polyglot.java.JavaServerLogRepository
 import ua.kpi.comsys.polyglot.java.LogAnalysisReport
 import ua.kpi.comsys.polyglot.java.LogChunkRequest
 
 class ServerTelemetryProcessor(
     private val repository: JavaServerLogRepository
-) {
+) : Closeable {
 
     private val LoomDispatcher = Executors.newVirtualThreadPerTaskExecutor().asCoroutineDispatcher()
+    private val scope = CoroutineScope(SupervisorJob() + LoomDispatcher)
+
+    @Volatile
+    private var closed = false
 
     suspend fun analyzeServerLogs(request: LogChunkRequest): LogAnalysisReport = coroutineScope {
         val startTime = System.currentTimeMillis()
@@ -35,9 +46,36 @@ class ServerTelemetryProcessor(
             System.currentTimeMillis() - startTime
         )
     }
+    
+    @JvmOverloads
+    @Throws(IOException::class)
+    fun analyzeLogsAsync(
+        serverId: String,
+        startChunk: Int = 0,
+        endChunk: Int = 5
+    ): CompletableFuture<LogAnalysisReport> {
+        if (closed) {
+            throw IOException("ServerTelemetryProcessor is closed")
+        }
+        val request = LogChunkRequest(serverId, startChunk, endChunk)
+        return scope.future { analyzeServerLogs(request) }
+    }
+
+    override fun close() {
+        closed = true
+        scope.cancel()
+        LoomDispatcher.close()
+    }
 
     private fun countOccurrences(text: String, word: String): Int =
         text.split("\\s+".toRegex()).count {
             it.equals(word, ignoreCase = true)
         }
+    
+    companion object {
+
+        @JvmStatic
+        fun create(repository: JavaServerLogRepository): ServerTelemetryProcessor =
+            ServerTelemetryProcessor(repository)
+    }
 }
